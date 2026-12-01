@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="UTF-8">
+  <title>SIP – WebRTC Klient | VoIP I</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 560px; margin: 2rem auto; padding: 0 1rem; background: #f8fafc; color: #1e293b; }
+    .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 10px; padding: 1.5rem; box-shadow: 0 2px 8px rgba(0,0,0,0.04); }
+    h1 { margin-top: 0; font-size: 1.4rem; }
+    label { display: block; margin-top: 0.9rem; font-weight: 600; font-size: 0.9rem; }
+    select, input { width: 100%; padding: 0.55rem; margin-top: 0.3rem; border: 1px solid #cbd5e1; border-radius: 6px; box-sizing: border-box; }
+    .row { display: flex; gap: 0.6rem; margin-top: 1rem; flex-wrap: wrap; }
+    button { flex: 1; padding: 0.65rem 1rem; border: none; border-radius: 6px; font-weight: 600; cursor: pointer; color: #fff; }
+    .btn-primary { background: #0f62fe; }
+    .btn-call { background: #16a34a; }
+    .btn-answer { background: #0284c7; }
+    .btn-hangup { background: #dc2626; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    #status { margin-top: 1rem; padding: 0.6rem; border-radius: 6px; background: #f1f5f9; font-weight: 600; }
+    #log { margin-top: 1rem; background: #0f172a; color: #e2e8f0; padding: 0.8rem; border-radius: 6px; height: 180px; overflow-y: auto; font-family: monospace; font-size: 0.82rem; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>SIP – WebRTC Klient (JsSIP)</h1>
+    <label for="profile">Profil / kodek (linka na Asterisku):</label>
+    <select id="profile">
+      <option value="1001|heslo1001">Linka 1001 – Kodek Opus (48 kHz)</option>
+      <option value="1011|heslo1011">Linka 1011 – Kodek G.711 A-law (PCMA 8 kHz)</option>
+    </select>
+
+    <label for="target">Volaná linka (MicroSIP):</label>
+    <input id="target" type="text" value="1002">
+
+    <div class="row">
+      <button id="btnRegister" class="btn-primary">Připojit (WSS)</button>
+      <button id="btnCall" class="btn-call" disabled>Volat</button>
+      <button id="btnAnswer" class="btn-answer" disabled>Přijmout</button>
+      <button id="btnHangup" class="btn-hangup" disabled>Zavěsit</button>
+    </div>
+
+    <div id="status">Stav: Nepřipojeno</div>
+    <audio id="remoteAudio" autoplay playsinline></audio>
+    <div id="log"></div>
+  </div>
+
+  <script src="./jssip.min.js"></script>
+  <script>
+    const host = window.location.hostname || '192.168.56.101';
+    let ua = null;
+    let currentSession = null;
+
+    const elStatus = document.getElementById('status');
+    const elLog = document.getElementById('log');
+    const elAudio = document.getElementById('remoteAudio');
+    const btnRegister = document.getElementById('btnRegister');
+    const btnCall = document.getElementById('btnCall');
+    const btnAnswer = document.getElementById('btnAnswer');
+    const btnHangup = document.getElementById('btnHangup');
+
+    function log(msg) {
+      const t = new Date().toLocaleTimeString();
+      elLog.textContent += `[${t}] ${msg}\n`;
+      elLog.scrollTop = elLog.scrollHeight;
+    }
+
+    function setStatus(text) { elStatus.textContent = 'Stav: ' + text; }
+
+    function attachAudio(pc) {
+      if (!pc) return;
+      pc.addEventListener('track', (e) => {
+        elAudio.srcObject = (e.streams && e.streams[0]) ? e.streams[0] : new MediaStream([e.track]);
+        elAudio.play().catch(err => log('Audio autoplay: ' + err));
+      });
+    }
+
+    function bindSession(session) {
+      currentSession = session;
+      btnHangup.disabled = false;
+      btnCall.disabled = true;
+
+      let iceReady = false;
+      session.on('icecandidate', (data) => {
+        if (!iceReady) {
+          iceReady = true;
+          setTimeout(() => data.ready(), 400);
+        }
+      });
+
+      session.on('peerconnection', (e) => attachAudio(e.peerconnection));
+      if (session.connection) attachAudio(session.connection);
+
+      session.on('sdp', (e) => {
+        const codecs = (e.sdp.match(/a=rtpmap:\d+\s+[^\r\n]+/g) || []).join(', ');
+        log(`SDP (${e.originator}/${e.type}): ${codecs}`);
+      });
+
+      session.on('progress', () => { setStatus('Vyzvání...'); log('Vyzvání protistrana.'); });
+      session.on('accepted', () => { setStatus('Hovor probíhá'); btnAnswer.disabled = true; log('Hovor přijat.'); });
+      session.on('confirmed', () => { setStatus('Hovor probíhá (DTLS-SRTP aktivní)'); log('Hovor potvrzen (ACK).'); });
+
+      const onEnd = (e) => {
+        setStatus('Připojeno (připraven k volání)');
+        log('Hovor ukončen: ' + (e.cause || 'OK'));
+        currentSession = null;
+        btnCall.disabled = false;
+        btnAnswer.disabled = true;
+        btnHangup.disabled = true;
+        elAudio.srcObject = null;
+      };
+      session.on('ended', onEnd);
+      session.on('failed', onEnd);
+    }
+
+    btnRegister.onclick = () => {
+      if (ua) { ua.stop(); ua = null; }
+      const [user, pass] = document.getElementById('profile').value.split('|');
+      const socket = new JsSIP.WebSocketInterface(`wss://${host}:8089/ws`);
+      ua = new JsSIP.UA({
+        sockets: [socket],
+        uri: `sip:${user}@${host}`,
+        password: pass,
+        register: true
+      });
+
+      ua.on('connected', () => log(`WSS spojení navázáno s wss://${host}:8089/ws`));
+      ua.on('registered', () => {
+        setStatus(`Registrováno jako linka ${user}`);
+        log(`SIP REGISTER 200 OK (linka ${user})`);
+        btnCall.disabled = false;
+      });
+      ua.on('registrationFailed', (e) => {
+        setStatus('Chyba registrace: ' + e.cause);
+        log('Registrace selhala: ' + e.cause);
+      });
+      ua.on('newRTCSession', (data) => {
+        if (data.originator === 'remote') {
+          bindSession(data.session);
+          setStatus('Příchozí hovor od ' + data.session.remote_identity.uri.user);
+          log('Příchozí hovor od ' + data.session.remote_identity.uri.user);
+          btnAnswer.disabled = false;
+        }
+      });
+
+      log(`Připojování linky ${user}...`);
+      ua.start();
+    };
+
+    btnCall.onclick = () => {
+      const target = document.getElementById('target').value.trim();
+      const session = ua.call(`sip:${target}@${host}`, {
+        mediaConstraints: { audio: true, video: false },
+        pcConfig: { iceServers: [] }
+      });
+      bindSession(session);
+      log(`Volám linku ${target}...`);
+    };
+
+    btnAnswer.onclick = () => {
+      if (!currentSession) return;
+      currentSession.answer({
+        mediaConstraints: { audio: true, video: false },
+        pcConfig: { iceServers: [] }
+      });
+    };
+
+    btnHangup.onclick = () => {
+      if (currentSession) currentSession.terminate();
+    };
+  </script>
+</body>
+</html>
